@@ -30,6 +30,7 @@ from .const import (
     COAP_PAYLOAD_MARKER,
     COAP_POST,
     DTLS1_2_VERSION,
+    DTLS_FALLBACK_PORTS,
     DTLS_PORT,
     FAN_INDEX_TO_MODE,
     FAN_MODE_TO_INDEX,
@@ -184,7 +185,7 @@ class SamsungACClient:
         host: str,
         cert_pem: str,
         key_pem: str,
-        port: int = DTLS_PORT,
+        port: int | None = None,
     ) -> None:
         """
         Initialize the client.
@@ -193,11 +194,13 @@ class SamsungACClient:
             host: AC IP address on the local network.
             cert_pem: Client certificate in PEM format.
             key_pem: Client EC private key in PEM format (no passphrase).
-            port: AC DTLS port (default 49154).
+            port: AC DTLS port, or None to auto-detect between 49154 and
+                fallback ports (remembered for subsequent reconnects).
 
         """
         self._host = host
-        self._port = port
+        self._port = port if port is not None else DTLS_PORT
+        self._auto_port = port is None
         self._cert_pem = cert_pem
         self._key_pem = key_pem
 
@@ -223,6 +226,11 @@ class SamsungACClient:
     def host(self) -> str:
         """Return the AC host address."""
         return self._host
+
+    @property
+    def port(self) -> int:
+        """Return the current or last successfully used DTLS port."""
+        return self._port
 
     @property
     def connected(self) -> bool:
@@ -554,9 +562,33 @@ class SamsungACClient:
 
     # --- Connection management (private, caller must hold lock) ---
     def _connect_locked(self) -> None:
-        """Establish the DTLS connection."""
+        """Establish the DTLS connection, trying fallback ports on failure."""
         self._disconnect_locked()
 
+        if self._auto_port:
+            ports = [
+                self._port,
+                *(p for p in DTLS_FALLBACK_PORTS if p != self._port),
+            ]
+        else:
+            ports = [self._port]
+
+        last_error: SamsungACConnectionError | None = None
+        for port in ports:
+            try:
+                self._connect_port_locked(port)
+            except SamsungACConnectionError as err:
+                last_error = err
+                continue
+            return
+
+        if last_error is not None:
+            raise last_error
+        msg = f"No DTLS candidate ports configured for {self._host}"
+        raise SamsungACConnectionError(msg)
+
+    def _connect_port_locked(self, port: int) -> None:
+        """Establish a DTLS connection to a specific port."""
         ctx = SSL.Context(SSL.DTLS_CLIENT_METHOD)
         ctx.use_certificate(
             crypto.load_certificate(crypto.FILETYPE_PEM, self._cert_pem.encode())
@@ -569,26 +601,31 @@ class SamsungACClient:
 
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         sock.settimeout(self._recv_timeout)
-        sock.connect((self._host, self._port))
+        sock.connect((self._host, port))
 
         conn = SSL.Connection(ctx, sock)
         conn.set_connect_state()
 
         t_start = time.monotonic()
-        handshake_done = self._perform_handshake(conn, sock)
+        try:
+            handshake_done = self._perform_handshake(conn, sock, port)
+        except Exception:
+            sock.close()
+            raise
         if not handshake_done:
             sock.close()
-            msg = f"DTLS handshake to {self._host}:{self._port} timed out"
+            msg = f"DTLS handshake to {self._host}:{port} timed out"
             raise SamsungACConnectionError(msg)
 
         self._conn = conn
         self._sock = sock
+        self._port = port
         elapsed = time.monotonic() - t_start
-        LOGGER.debug(
-            "DTLS connected to %s:%d in %.1fs", self._host, self._port, elapsed
-        )
+        LOGGER.debug("DTLS connected to %s:%d in %.1fs", self._host, port, elapsed)
 
-    def _perform_handshake(self, conn: SSL.Connection, sock: socket.socket) -> bool:
+    def _perform_handshake(
+        self, conn: SSL.Connection, sock: socket.socket, port: int = DTLS_PORT
+    ) -> bool:
         """
         Run the DTLS handshake with timeout and retry logic.
 
@@ -605,7 +642,7 @@ class SamsungACClient:
             except TimeoutError:
                 continue
             except SSL.Error as err:
-                msg = f"DTLS handshake to {self._host}:{self._port} failed: {err}"
+                msg = f"DTLS handshake to {self._host}:{port} failed: {err}"
                 raise SamsungACConnectionError(msg) from err
             else:
                 return True
@@ -758,7 +795,9 @@ class SamsungACClient:
         """
         Send a CoAP request and wait for the response.
 
-        Reconnects once on failure before raising.
+        Reconnects once with a fresh DTLS handshake on any request failure
+        (including response timeouts), and closes broken sessions so the
+        next call never reuses a dead connection.
         """
         for attempt in range(2):
             try:
@@ -766,18 +805,21 @@ class SamsungACClient:
                 msg = self._build_message(method, path, payload)
                 self._active_conn.send(msg)
                 return self._receive_response()
-            except SamsungACRequestError:
-                raise
-            except SamsungACConnectionError:
-                raise
-            except Exception as err:
-                if attempt == 0:
-                    LOGGER.debug("Request to %s failed, reconnecting: %s", path, err)
-                    self._disconnect_locked()
-                    continue
+            except (
+                OSError,
+                SSL.Error,
+                SamsungACRequestError,
+                SamsungACConnectionError,
+            ) as err:
+                last_error = err
 
-                msg_str = f"Request to {path} failed after reconnect: {err}"
-                raise SamsungACRequestError(msg_str) from err
+            self._disconnect_locked()
+            if attempt == 0:
+                LOGGER.debug("Request to %s failed, reconnecting: %s", path, last_error)
+                continue
+
+            msg_str = f"Request to {path} failed after reconnect: {last_error}"
+            raise SamsungACRequestError(msg_str) from last_error
 
         # Unreachable but satisfies type checkers
         return None, None

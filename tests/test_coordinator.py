@@ -76,6 +76,21 @@ async def test_update_request_error(
         await coordinator._async_update_data()
 
 
+async def test_update_empty_status_raises_update_failed(
+    coordinator: SamsungACCoordinator,
+) -> None:
+    """Empty status (all core polls timed out) marks entities unavailable."""
+    with (
+        patch.object(
+            coordinator.hass,
+            "async_add_executor_job",
+            AsyncMock(return_value=ACStatus()),
+        ),
+        pytest.raises(UpdateFailed, match="No core status"),
+    ):
+        await coordinator._async_update_data()
+
+
 async def test_optimistic_update(
     coordinator: SamsungACCoordinator,
     mock_status: ACStatus,

@@ -76,7 +76,12 @@ class SamsungACCoordinator(DataUpdateCoordinator[ACStatus]):
     async def _async_update_data(self) -> ACStatus:
         """Fetch AC status via the blocking DTLS client."""
         try:
-            return await self.hass.async_add_executor_job(self.client.get_status)
+            status = await self.hass.async_add_executor_job(self.client.get_status)
         except (SamsungACConnectionError, SamsungACRequestError) as err:
             msg = f"Error communicating with AC: {err}"
             raise UpdateFailed(msg) from err
+
+        if status.power is None and status.hvac_mode is None:
+            msg = "No core status received from AC (power and mode unavailable)"
+            raise UpdateFailed(msg)
+        return status

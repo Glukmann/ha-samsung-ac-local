@@ -14,6 +14,7 @@ DOMAIN = "samsung_ac_local"
 
 # Network
 DTLS_PORT = 49154
+DTLS_FALLBACK_PORTS: tuple[int, ...] = (49155,)
 # OpenSSL's DTLS1_2_VERSION, which pyOpenSSL does not export. The AC only speaks
 # DTLS 1.2 and fails the handshake when the ClientHello also offers DTLS 1.3,
 # which OpenSSL 4.1 does by default.
