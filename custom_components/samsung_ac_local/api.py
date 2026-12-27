@@ -179,6 +179,8 @@ class SamsungACClient:
     _recv_timeout: float = 3.0
     # Receive attempts per request before declaring failure
     _max_retries: int = 2
+    # Minimum pause after a failed DTLS handshake before trying again
+    _connect_cooldown: float = 15.0
 
     def __init__(
         self,
@@ -201,6 +203,8 @@ class SamsungACClient:
         self._host = host
         self._port = port if port is not None else DTLS_PORT
         self._auto_port = port is None
+        self._last_connect_failure: float | None = None
+        self._poll_aborted = False
         self._cert_pem = cert_pem
         self._key_pem = key_pem
 
@@ -264,6 +268,7 @@ class SamsungACClient:
             ACStatus dataclass with current AC state.
 
         """
+        self._poll_aborted = False
         status = ACStatus()
         self._poll_power(status)
         self._poll_mode(status)
@@ -562,8 +567,17 @@ class SamsungACClient:
 
     # --- Connection management (private, caller must hold lock) ---
     def _connect_locked(self) -> None:
-        """Establish the DTLS connection, trying fallback ports on failure."""
+        """Establish the DTLS connection with failure cooldown, auto-detecting port."""
         self._disconnect_locked()
+
+        if self._last_connect_failure is not None:
+            since_fail = time.monotonic() - self._last_connect_failure
+            if since_fail < self._connect_cooldown:
+                msg = (
+                    f"DTLS reconnect cooling down "
+                    f"({self._connect_cooldown - since_fail:.1f}s left)"
+                )
+                raise SamsungACConnectionError(msg)
 
         if self._auto_port:
             ports = [
@@ -580,8 +594,13 @@ class SamsungACClient:
             except SamsungACConnectionError as err:
                 last_error = err
                 continue
+            # Lock the working port so reconnects never probe other ports
+            self._auto_port = False
+            self._last_connect_failure = None
             return
 
+        self._last_connect_failure = time.monotonic()
+        self._poll_aborted = True
         if last_error is not None:
             raise last_error
         msg = f"No DTLS candidate ports configured for {self._host}"
@@ -868,6 +887,8 @@ class SamsungACClient:
         the code is 2.xx and the body is a dict.
         """
         with self._lock:
+            if self._poll_aborted:
+                return None, None
             try:
                 code, data = self._request_locked(COAP_GET, resource.value)
             except (SamsungACConnectionError, SamsungACRequestError) as err:

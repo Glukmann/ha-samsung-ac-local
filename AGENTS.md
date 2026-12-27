@@ -32,7 +32,7 @@ Home Assistant custom integration for local control of Samsung OCF air condition
 - pyOpenSSL over python-mbedtls: HA runs on Alpine (musl), mbedtls has no musl wheels. pyOpenSSL is already in HA core.
 - Blocking client + executor: pyOpenSSL DTLS is synchronous. No async DTLS lib exists for Python.
 - Bundled certificate: The Samsung cloud UUID is global (same for all Samsung OCF devices) and provisioned into every device's ACL during SmartThings pairing. The AC does not verify cert chains - it only extracts the UUID and checks ACL. This means zero setup beyond providing the AC IP.
-- Class-level timeouts: 10s handshake, 3s recv - not configurable, they're protocol physics.
+- Class-level timeouts: 10s handshake, 3s recv, 15s failed-handshake cooldown - not configurable. Auto-detected port locks after first successful connect (`_auto_port` becomes False). A failed DTLS handshake aborts remaining polls in the current `get_status()` cycle (`_poll_aborted`) so embedded DTLS stacks are not flooded with reconnect handshakes.
 - Token validation in responses: UDP can deliver stale/reordered packets.
 - Samsung uses Fahrenheit for outdoor temp in options array despite device locale.
 - `_get()` guards against non-dict CBOR responses (firmware quirk, returns None).

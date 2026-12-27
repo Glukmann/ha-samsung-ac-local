@@ -1834,6 +1834,64 @@ class TestConnectionManagement:
 
         assert [c.args for c in m.call_args_list] == [(49160,)]
 
+    def test_failed_handshake_aborts_remaining_polls_with_cooldown(self) -> None:
+        """Unreachable AC causes no handshake storm across a 19-resource poll."""
+        client = SamsungACClient("192.168.0.100", FAKE_CERT, FAKE_KEY)
+        now = [1000.0]
+
+        with (
+            patch(
+                "custom_components.samsung_ac_local.api.time.monotonic",
+                side_effect=lambda: now[0],
+            ),
+            patch.object(
+                client,
+                "_connect_port_locked",
+                side_effect=SamsungACConnectionError("timed out"),
+            ) as mock_ports,
+        ):
+            status = client.get_status()
+            # Only the initial two candidate-port attempts; zero retry handshakes
+            assert mock_ports.call_count == 2
+            assert status.power is None
+            assert status.hvac_mode is None
+            assert client._poll_aborted is True
+
+            # Immediate manual retry is blocked by cooldown, still no handshakes
+            now[0] += 5.0
+            with pytest.raises(SamsungACConnectionError, match="cooling down"):
+                client.connect()
+            assert mock_ports.call_count == 2
+
+            # After cooldown expires a new handshake attempt is allowed
+            now[0] += 20.0
+            client._poll_aborted = False
+            with pytest.raises(SamsungACConnectionError):
+                client.connect()
+            assert mock_ports.call_count == 4
+
+    def test_discovered_port_not_reprobed_after_lock(self) -> None:
+        """Once auto-detected, _auto_port turns False and only known port is used."""
+        client = SamsungACClient("192.168.0.100", FAKE_CERT, FAKE_KEY)
+
+        def connect_port(port: int) -> None:
+            if port == 49154:
+                msg = "timed out"
+                raise SamsungACConnectionError(msg)
+            client._port = port
+
+        with patch.object(
+            client, "_connect_port_locked", side_effect=connect_port
+        ) as m:
+            client.connect()
+            assert client.port == 49155
+            assert client._auto_port is False
+
+            m.reset_mock()
+            client.disconnect()
+            client.connect()
+            assert [c.args for c in m.call_args_list] == [(49155,)]
+
     def test_host_property(self) -> None:
         """Host property returns the configured address."""
         client = SamsungACClient("10.0.0.1", FAKE_CERT, FAKE_KEY)
